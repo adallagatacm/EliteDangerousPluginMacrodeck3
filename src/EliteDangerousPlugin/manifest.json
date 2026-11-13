@@ -28,6 +28,6 @@
   "license": "MIT",
   "repository": "https://github.com/adallagatacm/EliteDangerousPluginMacrodeck3",
   "compatibility": {
-    "macroDeck": ">=3.0.0-17"
+    "macroDeck": ">=3.0.2"
   }
 }
