@@ -3,7 +3,7 @@
   "manifestVersion": 1,
   "id": "com.grega81.elite-dangerous",
   "name": "Elite Dangerous",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Reads Elite Dangerous journals and status, exposing game state as Macro Deck variables.",
   "icon": "Assets/icon.svg",
   "entrypoints": {
@@ -26,8 +26,8 @@
     "name": "Grega81"
   },
   "license": "MIT",
-  "repository": "https://github.com/Grega81/elite-dangerous-plugin",
+  "repository": "https://github.com/adallagatacm/EliteDangerousPluginMacrodeck3",
   "compatibility": {
-    "macroDeck": ">=3.0.0-16"
+    "macroDeck": ">=3.0.0-17"
   }
 }

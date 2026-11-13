@@ -16,6 +16,7 @@
 skills-lock.json
 graphify-out
 wiki-vault
+**/.vs/
 
 # Visual Studio Code
 .vscode/*
@@ -92,6 +93,9 @@ buildNumber.properties
 keys/
 *.user
 *.suo
+
+# Macro Deck plugin artifacts
+artifacts/
 
 # Local credentials persisted by the real-host launch profile
 **/.macrodeck-dev-state/
