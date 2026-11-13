@@ -1,7 +1,7 @@
 # Elite Dangerous — Macro Deck 3 Plugin
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
-![Macro Deck](https://img.shields.io/badge/Macro%20Deck-3.0%20beta-orange.svg)
+![Macro Deck](https://img.shields.io/badge/Macro%20Deck-3.0.2-orange.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)
 ![.NET](https://img.shields.io/badge/.NET-10.0-purple.svg)
 
