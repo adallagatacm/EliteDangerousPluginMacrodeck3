@@ -3,7 +3,7 @@
   "manifestVersion": 1,
   "id": "com.grega81.elite-dangerous",
   "name": "Elite Dangerous",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Reads Elite Dangerous journals and status, exposing game state as Macro Deck variables.",
   "icon": "Assets/icon.svg",
   "entrypoints": {
@@ -28,6 +28,10 @@
   "license": "MIT",
   "repository": "https://github.com/adallagatacm/EliteDangerousPluginMacrodeck3",
   "compatibility": {
-    "macroDeck": ">=3.0.2"
+<<<<<<< HEAD
+    "macroDeck": ">=3.1.2"
+=======
+    "macroDeck": ">=3.1.2"
+>>>>>>> dc32eeb (Riscrittura plugin: variabili tipizzate, IVariableProvider, supporto Linux/Proton)
   }
 }

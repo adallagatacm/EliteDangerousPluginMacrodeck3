@@ -1,437 +1,342 @@
-using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using Serilog;
 
 namespace EliteDangerousPlugin;
 
+/// <summary>
+/// Legge Status.json e i journal di Elite Dangerous e ne ricostruisce lo stato in
+/// <see cref="EliteStatusModel"/>. Non conosce Macro Deck: avvisa con un solo evento,
+/// <see cref="Changed"/>, e chi ascolta legge lo stato con <see cref="GetSnapshot"/>.
+/// </summary>
 public sealed class EliteJournalWatcher : IDisposable
 {
+    // Per forzare una cartella diversa (per esempio un prefisso Proton non standard).
+    private const string JournalDirEnvVar = "ED_JOURNAL_DIR";
+
+    // UnderAttack ed EscapeInterdiction sono impulsi: restano veri per qualche secondo.
+    private static readonly TimeSpan PulseDuration = TimeSpan.FromSeconds(10);
+
     private readonly ILogger _logger;
-    private readonly string _journalDirectory;
-    private readonly object _readLock = new();
-    private readonly object _statusLock = new();
 
-    private FileSystemWatcher? _journalWatcher;
+    // _gate serializza ogni lettura di file (timer e FileSystemWatcher arrivano da thread diversi);
+    // _stateLock protegge _status e _dirty, perché GetSnapshot() è chiamato da altri thread.
+    private readonly object _gate = new();
+    private readonly object _stateLock = new();
+
+    private EliteStatusModel _status = new();
+    private bool _dirty;
+
+    // Tutto ciò che segue è toccato solo sotto _gate.
+    private string? _journalDirectory;
     private FileSystemWatcher? _statusWatcher;
-    private Timer? _pollTimer;
-    private Timer? _folderRetryTimer;
+    private FileSystemWatcher? _journalWatcher;
+    private Timer? _timer;
+    private string? _currentJournal;
+    private long _offset;
+    private int _tick;
+    private int _searchTick;
+    private bool _warnedMissingDirectory;
+    private Live _lastLive;
+    private DateTime _underAttackUntil = DateTime.MinValue;
+    private DateTime _escapedUntil = DateTime.MinValue;
 
-    private readonly ConcurrentDictionary<string, long> _journalOffsets = new();
-    private string _currentJournalFile = "";
-    private bool _initialized;
-    private bool _silentReplay = true;
-    private bool _disposed;
-
-    public EliteStatusModel Status { get; } = new();
-
-    // ─── Eventi di stato generale ───────────────────────────────
-    public event EventHandler<string>? SystemChanged;
-    public event EventHandler<string>? StationChanged;
-    public event EventHandler<(string Commander, string Ship)>? CommanderChanged;
-    public event EventHandler<(string Ship, string Name, string Ident)>? ShipChanged;
-    public event EventHandler<(double X, double Y, double Z)>? StarPosChanged;
-
-    // ─── Eventi da Status.json ──────────────────────────────────
-    public event EventHandler<bool>? DockedChanged;
-    public event EventHandler<bool>? LandedChanged;
-    public event EventHandler<bool>? LandingGearChanged;
-    public event EventHandler<bool>? ShieldsChanged;
-    public event EventHandler<bool>? SupercruiseChanged;
-    public event EventHandler<bool>? FlightAssistChanged;
-    public event EventHandler<bool>? HardpointsChanged;
-    public event EventHandler<bool>? FsdChargingChanged;
-    public event EventHandler<bool>? FsdCooldownChanged;
-    public event EventHandler<bool>? LowFuelChanged;
-    public event EventHandler<bool>? InWingChanged;
-    public event EventHandler<bool>? LightsOnChanged;
-    public event EventHandler<bool>? CargoScoopChanged;
-    public event EventHandler<bool>? SilentRunningChanged;
-    public event EventHandler<bool>? ScoopingFuelChanged;
-    public event EventHandler<bool>? FsdMassLockedChanged;
-    public event EventHandler<bool>? OverheatingChanged;
-    public event EventHandler<bool>? InDangerChanged;
-    public event EventHandler<bool>? BeingInterdictedChanged;
-    public event EventHandler<bool>? InMainShipChanged;
-    public event EventHandler<bool>? InFighterChanged;
-    public event EventHandler<bool>? InSrvChanged;
-
-    // ─── Valori da Status.json ──────────────────────────────────
-    public event EventHandler<string>? LegalStateChanged;
-    public event EventHandler<string>? BodyNameChanged;
-    public event EventHandler<(double Main, double Reservoir, double Capacity)>? FuelChanged;
-    public event EventHandler<(double Tons, double Capacity)>? CargoChanged;
-    public event EventHandler<long>? BalanceChanged;
-    public event EventHandler<(int Sys, int Eng, int Wep)>? PipsChanged;
-    public event EventHandler<(double Lat, double Lon, double Alt, int Head)>? PositionChanged;
-
-    // ─── Gradi e progressi ──────────────────────────────────────
-    public event EventHandler<(int Combat, int Trade, int Explore, int Empire, int Federation, int Cqc)>? RankChanged;
-    public event EventHandler<(int Combat, int Trade, int Explore, int Empire, int Federation, int Cqc)>? ProgressChanged;
-
-    // ─── Combattimento ──────────────────────────────────────────
-    public event EventHandler<bool>? UnderAttackChanged;
-    public event EventHandler<bool>? InterdictedChanged;
-    public event EventHandler<bool>? EscapedInterdictionChanged;
-    public event EventHandler<long>? BountyChanged;
-    public event EventHandler<double>? HullDamageChanged;
-
-    // ─── Missioni ───────────────────────────────────────────────
-    public event EventHandler<int>? MissionCountChanged;
-    public event EventHandler<string>? MissionNameChanged;
-    public event EventHandler<long>? MissionRewardChanged;
-
-    // ─── Esplorazione ───────────────────────────────────────────
-    public event EventHandler<string>? ScanBodyChanged;
-    public event EventHandler<string>? ScanTypeChanged;
-    public event EventHandler<string>? MaterialChanged;
-    public event EventHandler<int>? FssBodiesChanged;
-
-    // ─── Mercato ────────────────────────────────────────────────
-    public event EventHandler<long>? MarketProfitChanged;
-
-    // ─── Flags2 Odyssey ─────────────────────────────────────────
-    public event EventHandler<bool>? OnFootChanged;
-    public event EventHandler<bool>? InTaxiChanged;
-    public event EventHandler<bool>? InMulticrewChanged;
-    public event EventHandler<bool>? LowOxygenChanged;
-    public event EventHandler<bool>? LowHealthChanged;
+    private volatile bool _started;
+    private volatile bool _disposed;
+    private volatile bool _journalFound;
+    private volatile bool _rescan;   // un file journal è comparso: va riesaminata la cartella subito
 
     public EliteJournalWatcher(ILogger logger)
     {
         _logger = logger.ForContext<EliteJournalWatcher>();
-        _journalDirectory = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "Saved Games", "Frontier Developments", "Elite Dangerous");
-
-        if (!Directory.Exists(_journalDirectory))
-        {
-            _logger.Warning("Journal directory not found: {Dir} - will retry", _journalDirectory);
-            _folderRetryTimer = new Timer(_ => TryInit(), null,
-                TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
-            return;
-        }
-
-        InitWatchers();
     }
 
-    private void TryInit()
+    /// <summary>Lo stato è cambiato (anche solo di poco): chi ascolta rilegge <see cref="GetSnapshot"/>.</summary>
+    public event EventHandler? Changed;
+
+    /// <summary>True quando la cartella dei journal è stata trovata.</summary>
+    public bool JournalFound => _journalFound;
+
+    /// <summary>Copia consistente dello stato corrente.</summary>
+    public EliteStatusModel GetSnapshot()
     {
-        if (_disposed) return;
-        if (!Directory.Exists(_journalDirectory)) return;
-
-        _logger.Information("Journal directory found, initializing");
-        _folderRetryTimer?.Dispose();
-        _folderRetryTimer = null;
-        InitWatchers();
-        Start();
+        lock (_stateLock) { return _status.Clone(); }
     }
 
-    private void InitWatchers()
-    {
-        _logger.Information("Journal directory: {Dir}", _journalDirectory);
-
-        _statusWatcher = new FileSystemWatcher(_journalDirectory, "Status.json")
-        {
-            NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size,
-            EnableRaisingEvents = true
-        };
-        _statusWatcher.Changed += (_, _) => ReadStatusFile();
-
-        _journalWatcher = new FileSystemWatcher(_journalDirectory, "Journal.*.log")
-        {
-            NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
-            EnableRaisingEvents = true
-        };
-        _journalWatcher.Created += (_, e) => HandleJournalChange(e.FullPath);
-        _journalWatcher.Changed += (_, e) => HandleJournalChange(e.FullPath);
-
-        _pollTimer = new Timer(_ => PollJournals(), null,
-            TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
-    }
+    // ─────────────────────────────────────────────────────────────
+    // Ciclo di vita (riavviabile: l'host può fare Shutdown e poi Initialize)
+    // ─────────────────────────────────────────────────────────────
 
     public void Start()
     {
-        if (_journalWatcher == null) return;
-        ReadStatusFile();
-        InitializeOffsets();
-        PollJournals();
+        if (_disposed || _started) return;
 
-        Task.Run(async () =>
+        lock (_gate)
         {
-            await Task.Delay(3000);
-            _silentReplay = false;
-            _logger.Information("Silent replay finished, events active");
-        });
-    }
+            if (_started) return;
+            _started = true;
 
-    private void InitializeOffsets()
-    {
-        lock (_readLock)
-        {
-            try
+            // Ripartenza pulita: i journal vengono riletti dall'inizio e lo stato ricostruito.
+            lock (_stateLock)
             {
-                var files = Directory.GetFiles(_journalDirectory, "Journal.*.log");
-                if (files.Length == 0) return;
+                _status = new EliteStatusModel();
+                _dirty = true;
+            }
+            _journalDirectory = null;
+            _currentJournal = null;
+            _offset = 0;
+            _tick = 0;
+            _searchTick = 0;
+            _lastLive = default;
+            _underAttackUntil = DateTime.MinValue;
+            _escapedUntil = DateTime.MinValue;
+            _journalFound = false;
+            _rescan = false;
 
-                var latest = files.OrderByDescending(File.GetLastWriteTimeUtc).First();
-                foreach (var file in files)
-                {
-                    if (file == latest)
-                    {
-                        _journalOffsets[file] = 0L;
-                        _currentJournalFile = latest;
-                        _logger.Information("Current journal: {File}", Path.GetFileName(latest));
-                    }
-                    else
-                    {
-                        _journalOffsets[file] = new FileInfo(file).Length;
-                    }
-                }
-                _initialized = true;
-            }
-            catch (Exception ex)
-            {
-                _logger.Error(ex, "Error initializing offsets");
-            }
+            _timer = new Timer(_ => Pump(wait: false), null, TimeSpan.FromMilliseconds(100), TimeSpan.FromSeconds(1));
         }
     }
 
-    // ─────────────────────────────────────────────────────────────
-    // Status.json
-    // ─────────────────────────────────────────────────────────────
-
-    private void ReadStatusFile()
+    public void Stop()
     {
-        var path = Path.Combine(_journalDirectory, "Status.json");
-        if (!File.Exists(path)) return;
+        Timer? timer;
+        FileSystemWatcher? statusWatcher, journalWatcher;
 
-        StatusJson? status;
+        lock (_gate)
+        {
+            _started = false;
+            timer = _timer; _timer = null;
+            statusWatcher = _statusWatcher; _statusWatcher = null;
+            journalWatcher = _journalWatcher; _journalWatcher = null;
+            _journalDirectory = null;
+            _journalFound = false;
+        }
+
+        // Fuori dal lock: i callback dei FileSystemWatcher aspettano _gate, e Dispose() potrebbe
+        // attendere proprio quei callback.
+        timer?.Dispose();
+        statusWatcher?.Dispose();
+        journalWatcher?.Dispose();
+    }
+
+    /// <summary>Rilegge subito Status.json e i journal (azione di resync).</summary>
+    public void Refresh() => Pump(wait: true);
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        Stop();
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // Giro di lettura
+    // ─────────────────────────────────────────────────────────────
+
+    private void Pump(bool wait)
+    {
+        if (_disposed || !_started) return;
+        if (!Monitor.TryEnter(_gate, wait ? Timeout.Infinite : 0)) return;
+
         try
         {
-            var json = ReadFileWithRetry(path);
-            if (string.IsNullOrEmpty(json)) return;
-            status = JsonSerializer.Deserialize<StatusJson>(json);
-        }
-        catch (JsonException)
-        {
-            _logger.Debug("Status.json incomplete, will retry");
-            return;
+            if (!_started || !EnsureJournalDirectory()) return;
+
+            // La scansione della cartella costa: di norma la si fa ogni 5 giri. Un nuovo journal lo
+            // segnala però il FileSystemWatcher (_rescan) e in quel caso si guarda subito.
+            if (_currentJournal == null || _rescan || _tick++ % 5 == 0)
+            {
+                _rescan = false;
+                SelectCurrentJournal();
+            }
+
+            ReadJournal();
+            ReadStatusFile();
+            ExpirePulses();
         }
         catch (Exception ex)
         {
-            _logger.Debug(ex, "Error reading Status.json");
-            return;
+            _logger.Error(ex, "Error while reading Elite Dangerous files");
         }
-
-        if (status == null) return;
-
-        bool flagsChanged = false;
-        bool fuelChanged = false;
-        bool cargoChanged = false;
-        bool balanceChanged = false;
-        bool legalChanged = false;
-        bool bodyChanged = false;
-        bool pipsChanged = false;
-        bool posChanged = false;
-        uint oldFlags, oldFlags2;
-
-        lock (_statusLock)
+        finally
         {
-            oldFlags = Status.Flags;
-            oldFlags2 = Status.Flags2;
-
-            if (Status.Flags != status.Flags) { Status.Flags = status.Flags; flagsChanged = true; }
-            if (Status.Flags2 != (status.Flags2 ?? 0)) { Status.Flags2 = status.Flags2 ?? 0; flagsChanged = true; }
-
-            if (Math.Abs(Status.FuelMain - (status.Fuel?.FuelMain ?? 0)) > 0.1 ||
-                Math.Abs(Status.FuelReservoir - (status.Fuel?.FuelReservoir ?? 0)) > 0.1)
-            {
-                Status.FuelMain = status.Fuel?.FuelMain ?? 0;
-                Status.FuelReservoir = status.Fuel?.FuelReservoir ?? 0;
-                fuelChanged = true;
-            }
-
-            if (Math.Abs(Status.CargoTons - (status.Cargo ?? 0)) > 0.1)
-            {
-                Status.CargoTons = status.Cargo ?? 0;
-                cargoChanged = true;
-            }
-
-            if (Status.Balance != (status.Balance ?? 0))
-            {
-                Status.Balance = status.Balance ?? 0;
-                balanceChanged = true;
-            }
-
-            if (Status.LegalState != (status.LegalState ?? "Unknown"))
-            {
-                Status.LegalState = status.LegalState ?? "Unknown";
-                legalChanged = true;
-            }
-
-            if (Status.Body != (status.BodyName ?? ""))
-            {
-                Status.Body = status.BodyName ?? "";
-                bodyChanged = true;
-            }
-
-            if (status.Pips != null && status.Pips.Length >= 3)
-            {
-                if (Status.PipsSys != status.Pips[0] || Status.PipsEng != status.Pips[1] || Status.PipsWep != status.Pips[2])
-                {
-                    Status.PipsSys = status.Pips[0];
-                    Status.PipsEng = status.Pips[1];
-                    Status.PipsWep = status.Pips[2];
-                    pipsChanged = true;
-                }
-            }
-
-            // Posizione planetaria
-            double lat = status.Latitude ?? 0;
-            double lon = status.Longitude ?? 0;
-            double alt = status.Altitude ?? 0;
-            int head = status.Heading ?? 0;
-            if (Math.Abs(Status.Latitude - lat) > 0.0001 || Math.Abs(Status.Longitude - lon) > 0.0001 ||
-                Math.Abs(Status.Altitude - alt) > 0.1 || Status.Heading != head)
-            {
-                Status.Latitude = lat; Status.Longitude = lon;
-                Status.Altitude = alt; Status.Heading = head;
-                posChanged = true;
-            }
+            Monitor.Exit(_gate);
         }
 
-        if (_silentReplay) return;
-
-        if (flagsChanged)
-        {
-            NotifyFlag(oldFlags, Status.Flags, 1u, DockedChanged, Status.IsDocked);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 1, LandedChanged, Status.IsLanded);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 2, LandingGearChanged, Status.LandingGearDown);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 3, ShieldsChanged, Status.ShieldsUp);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 4, SupercruiseChanged, Status.Supercruise);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 5, FlightAssistChanged, Status.FlightAssistOff);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 6, HardpointsChanged, Status.HardpointsDeployed);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 17, FsdChargingChanged, Status.FsdCharging);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 18, FsdCooldownChanged, Status.FsdCooldown);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 19, LowFuelChanged, Status.LowFuel);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 7, InWingChanged, Status.InWing);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 8, LightsOnChanged, Status.LightsOn);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 9, CargoScoopChanged, Status.CargoScoopDeployed);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 10, SilentRunningChanged, Status.SilentRunning);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 11, ScoopingFuelChanged, Status.ScoopingFuel);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 16, FsdMassLockedChanged, Status.FsdMassLocked);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 20, OverheatingChanged, Status.Overheating);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 22, InDangerChanged, Status.InDanger);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 23, BeingInterdictedChanged, Status.BeingInterdicted);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 24, InMainShipChanged, Status.InMainShip);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 25, InFighterChanged, Status.InFighter);
-            NotifyFlag(oldFlags, Status.Flags, 1u << 26, InSrvChanged, Status.InSrv);
-
-            // Flags2
-            NotifyFlag(oldFlags2, Status.Flags2, 1u, OnFootChanged, Status.OnFoot);
-            NotifyFlag(oldFlags2, Status.Flags2, 1u << 1, InTaxiChanged, Status.InTaxi);
-            NotifyFlag(oldFlags2, Status.Flags2, 1u << 2, InMulticrewChanged, Status.InMulticrew);
-            NotifyFlag(oldFlags2, Status.Flags2, 1u << 6, LowOxygenChanged, Status.LowOxygen);
-            NotifyFlag(oldFlags2, Status.Flags2, 1u << 7, LowHealthChanged, Status.LowHealth);
-        }
-
-        if (fuelChanged) FuelChanged?.Invoke(this, (Status.FuelMain, Status.FuelReservoir, Status.FuelCapacity));
-        if (cargoChanged) CargoChanged?.Invoke(this, (Status.CargoTons, Status.CargoCapacity));
-        if (balanceChanged) BalanceChanged?.Invoke(this, Status.Balance);
-        if (legalChanged) LegalStateChanged?.Invoke(this, Status.LegalState);
-        if (bodyChanged) BodyNameChanged?.Invoke(this, Status.Body);
-        if (pipsChanged) PipsChanged?.Invoke(this, (Status.PipsSys, Status.PipsEng, Status.PipsWep));
-        if (posChanged) PositionChanged?.Invoke(this, (Status.Latitude, Status.Longitude, Status.Altitude, Status.Heading));
+        FlushChanged();
     }
 
-    private void NotifyFlag(uint oldFlags, uint newFlags, uint mask,
-        EventHandler<bool>? handler, bool newValue)
+    private void FlushChanged()
     {
-        if (handler == null) return;
-        bool wasSet = (oldFlags & mask) != 0;
-        bool isSet = (newFlags & mask) != 0;
-        if (wasSet != isSet) handler.Invoke(this, newValue);
+        bool raise;
+        lock (_stateLock)
+        {
+            raise = _dirty;
+            _dirty = false;
+        }
+        if (!raise) return;
+
+        try { Changed?.Invoke(this, EventArgs.Empty); }
+        catch (Exception ex) { _logger.Error(ex, "A Changed handler threw"); }
+    }
+
+    private void Update(Action<EliteStatusModel> change)
+    {
+        lock (_stateLock)
+        {
+            change(_status);
+            _dirty = true;
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // Cartella dei journal (Windows, Linux/Proton, override)
+    // ─────────────────────────────────────────────────────────────
+
+    private static IEnumerable<string> CandidateJournalDirectories()
+    {
+        var overrideDir = Environment.GetEnvironmentVariable(JournalDirEnvVar);
+        if (!string.IsNullOrWhiteSpace(overrideDir))
+            yield return overrideDir;
+
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        var savedGames = Path.Combine("Saved Games", "Frontier Developments", "Elite Dangerous");
+
+        if (OperatingSystem.IsWindows())
+        {
+            yield return Path.Combine(home, savedGames);
+            yield break;
+        }
+
+        if (OperatingSystem.IsLinux())
+        {
+            // Elite Dangerous (Steam app id 359320) gira sotto Proton: il journal sta nel prefisso Wine.
+            var insidePrefix = Path.Combine("pfx", "drive_c", "users", "steamuser", savedGames);
+            var steamRoots = new[]
+            {
+                Path.Combine(home, ".local", "share", "Steam"),
+                Path.Combine(home, ".steam", "steam"),
+                Path.Combine(home, ".var", "app", "com.valvesoftware.Steam", ".local", "share", "Steam"),
+            };
+
+            foreach (var root in steamRoots)
+                yield return Path.Combine(root, "steamapps", "compatdata", "359320", insidePrefix);
+        }
+    }
+
+    private bool EnsureJournalDirectory()
+    {
+        if (_journalDirectory != null) return true;
+
+        // Cartella assente: riprova ogni 10 giri (circa 10 secondi).
+        if (_searchTick++ % 10 != 0) return false;
+
+        var dir = CandidateJournalDirectories().FirstOrDefault(Directory.Exists);
+        if (dir == null)
+        {
+            if (!_warnedMissingDirectory)
+            {
+                _warnedMissingDirectory = true;
+                _logger.Warning("Journal directory not found (looked in: {Dirs}) - will keep retrying. " +
+                                "Set {Env} to override.",
+                    string.Join(" | ", CandidateJournalDirectories()), JournalDirEnvVar);
+            }
+            return false;
+        }
+
+        _warnedMissingDirectory = false;
+        _journalDirectory = dir;
+        _journalFound = true;
+        _logger.Information("Journal directory: {Dir}", dir);
+        Update(_ => { });   // lo stato "cartella trovata" va comunicato anche se il resto non cambia
+        CreateFileWatchers(dir);
+        return true;
+    }
+
+    private void CreateFileWatchers(string dir)
+    {
+        // I watcher servono solo a ridurre la latenza: il timer da un secondo funziona anche senza.
+        try
+        {
+            _statusWatcher = new FileSystemWatcher(dir, "Status.json")
+            {
+                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size,
+                EnableRaisingEvents = true,
+            };
+            _statusWatcher.Changed += (_, _) => Pump(wait: true);
+
+            _journalWatcher = new FileSystemWatcher(dir, "Journal.*.log")
+            {
+                NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite | NotifyFilters.Size,
+                EnableRaisingEvents = true,
+            };
+            _journalWatcher.Created += (_, _) =>
+            {
+                _rescan = true;
+                Pump(wait: true);
+            };
+            _journalWatcher.Changed += (_, _) => Pump(wait: true);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "FileSystemWatcher unavailable, relying on polling only");
+        }
     }
 
     // ─────────────────────────────────────────────────────────────
     // Journal
     // ─────────────────────────────────────────────────────────────
 
-    private void HandleJournalChange(string filePath)
+    private void SelectCurrentJournal()
     {
-        lock (_readLock)
-        {
-            if (string.CompareOrdinal(filePath, _currentJournalFile) > 0)
-            {
-                _currentJournalFile = filePath;
-                _logger.Information("New current journal: {File}", Path.GetFileName(filePath));
-            }
-        }
-        ReadJournalIncremental(filePath);
+        if (_journalDirectory == null) return;
+
+        // I nomi (Journal.2026-11-13T145012.01.log) sono cronologici: il più grande è il più recente.
+        var latest = Directory.EnumerateFiles(_journalDirectory, "Journal.*.log")
+            .OrderByDescending(f => Path.GetFileName(f), StringComparer.Ordinal)
+            .FirstOrDefault();
+
+        if (latest == null || string.Equals(latest, _currentJournal, StringComparison.Ordinal)) return;
+
+        _logger.Information("Current journal: {File}", Path.GetFileName(latest));
+        _currentJournal = latest;
+        _offset = 0;   // un journal nuovo si legge per intero: lo stato si ricostruisce dal suo inizio
     }
 
-    private void PollJournals()
+    private void ReadJournal()
     {
-        if (_disposed) return;
+        var path = _currentJournal;
+        if (path == null) return;
+
         try
         {
-            if (!_initialized) return;
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
 
-            var files = Directory.GetFiles(_journalDirectory, "Journal.*.log");
-            if (files.Length == 0) return;
+            if (fs.Length < _offset) _offset = 0;   // file troncato o sostituito
+            if (fs.Length == _offset) return;
 
-            var latest = files.OrderByDescending(File.GetLastWriteTimeUtc).First();
-            if (latest != _currentJournalFile)
+            var toRead = (int)(fs.Length - _offset);
+            var buffer = new byte[toRead];
+            fs.Seek(_offset, SeekOrigin.Begin);
+            var read = fs.Read(buffer, 0, toRead);
+            if (read <= 0) return;
+
+            // Si consumano solo le righe complete: l'ultima potrebbe essere ancora in scrittura.
+            var lastNewline = Array.LastIndexOf(buffer, (byte)'\n', read - 1);
+            if (lastNewline < 0) return;
+
+            _offset += lastNewline + 1;
+
+            var text = Encoding.UTF8.GetString(buffer, 0, lastNewline + 1);
+            foreach (var line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
             {
-                _logger.Information("Current journal updated: {File}", Path.GetFileName(latest));
-                _currentJournalFile = latest;
+                if (!string.IsNullOrWhiteSpace(line)) ProcessJournalLine(line);
             }
-
-            ReadJournalIncremental(_currentJournalFile);
         }
-        catch (Exception ex)
+        catch (IOException)
         {
-            _logger.Error(ex, "Error polling journals");
-        }
-    }
-
-    private void ReadJournalIncremental(string filePath)
-    {
-        if (string.IsNullOrEmpty(filePath)) return;
-
-        lock (_readLock)
-        {
-            try
-            {
-                long offset = _journalOffsets.GetOrAdd(filePath, 0L);
-
-                using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                if (fs.Length <= offset) return;
-
-                int toRead = (int)(fs.Length - offset);
-                var buffer = new byte[toRead];
-                fs.Seek(offset, SeekOrigin.Begin);
-                int read = fs.Read(buffer, 0, toRead);
-                if (read <= 0) return;
-
-                int lastNl = Array.LastIndexOf(buffer, (byte)'\n', read - 1);
-                if (lastNl < 0) return;
-
-                _journalOffsets[filePath] = offset + lastNl + 1;
-
-                var text = Encoding.UTF8.GetString(buffer, 0, lastNl + 1);
-                foreach (var line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-                {
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-                    ProcessJournalLine(line);
-                }
-            }
-            catch (IOException) { }
-            catch (Exception ex)
-            {
-                _logger.Debug(ex, "Error reading journal {File}", filePath);
-            }
+            // File momentaneamente bloccato: si riprova al giro dopo.
         }
     }
 
@@ -442,270 +347,271 @@ public sealed class EliteJournalWatcher : IDisposable
             using var doc = JsonDocument.Parse(line);
             var root = doc.RootElement;
             if (!root.TryGetProperty("event", out var evt)) return;
-            var eventName = evt.GetString();
 
-            switch (eventName)
+            switch (evt.GetString())
             {
-                case "FSDJump":
-                    if (root.TryGetProperty("StarSystem", out var sys))
+                // ── Sessione ──────────────────────────────────────
+                case "LoadGame":
                     {
-                        var name = sys.GetString() ?? "";
-                        if (string.IsNullOrEmpty(name)) break;
-                        lock (_statusLock) { Status.System = name; }
-                        if (!_silentReplay) { _logger.Information("FSDJump -> {System}", name); SystemChanged?.Invoke(this, name); }
+                        var commander = Str(root, "Commander");
+                        var ship = NormalizeShip(Str(root, "Ship"));
+                        var shipName = Str(root, "ShipName");
+                        var shipIdent = Str(root, "ShipIdent");
+                        Update(s =>
+                        {
+                            s.GameRunning = true;
+                            if (commander != null) s.Commander = commander;
+                            if (ship.Length > 0) s.ShipType = ship;
+                            if (shipName != null) s.ShipName = shipName;
+                            if (shipIdent != null) s.ShipIdent = shipIdent;
+                            if (root.TryGetProperty("Credits", out var cr) && cr.TryGetInt64(out var credits))
+                                s.Credits = credits;
+                        });
+                        _logger.Information("LoadGame -> {Commander} ({Ship})", commander, ship);
+                        break;
                     }
-                    if (root.TryGetProperty("StarPos", out var pos) && pos.ValueKind == JsonValueKind.Array && pos.GetArrayLength() >= 3)
-                    {
-                        double x = pos[0].GetDouble(), y = pos[1].GetDouble(), z = pos[2].GetDouble();
-                        lock (_statusLock) { Status.StarPosX = x; Status.StarPosY = y; Status.StarPosZ = z; }
-                        if (!_silentReplay) StarPosChanged?.Invoke(this, (x, y, z));
-                    }
+
+                case "Shutdown":
+                    // Status.json resta con gli ultimi valori: a gioco chiuso azzeriamo noi.
+                    Update(s => s.ResetSession());
+                    _lastLive = default;
+                    _underAttackUntil = DateTime.MinValue;
+                    _escapedUntil = DateTime.MinValue;
+                    _logger.Information("Shutdown -> session state cleared");
                     break;
+
+                // ── Posizione ─────────────────────────────────────
+                case "FSDJump":
+                case "CarrierJump":
+                    {
+                        var system = Str(root, "StarSystem");
+                        var station = root.TryGetProperty("Docked", out var docked) &&
+                                      docked.ValueKind == JsonValueKind.True
+                            ? Str(root, "StationName") ?? ""
+                            : "";
+                        Update(s =>
+                        {
+                            if (!string.IsNullOrEmpty(system)) s.System = system;
+                            s.Station = station;
+                            s.Interdicted = false;
+                            ApplyStarPos(root, s);
+                        });
+                        break;
+                    }
 
                 case "Location":
                     {
-                        string sysName = "", stName = "";
-                        bool sysChanged = false, stChanged = false;
-                        lock (_statusLock)
+                        var system = Str(root, "StarSystem");
+                        var station = Str(root, "StationName") ?? "";
+                        Update(s =>
                         {
-                            if (root.TryGetProperty("StarSystem", out var locSys))
-                            {
-                                sysName = locSys.GetString() ?? "";
-                                if (!string.IsNullOrEmpty(sysName) && Status.System != sysName)
-                                { Status.System = sysName; sysChanged = true; }
-                            }
-                            if (root.TryGetProperty("StationName", out var station))
-                            {
-                                stName = station.GetString() ?? "";
-                                if (Status.Station != stName) { Status.Station = stName; stChanged = true; }
-                            }
-                            else
-                            {
-                                if (Status.Station != "") { Status.Station = ""; stName = ""; stChanged = true; }
-                            }
-                            if (root.TryGetProperty("StarPos", out var starPos) && starPos.ValueKind == JsonValueKind.Array && starPos.GetArrayLength() >= 3)
-                            {
-                                double x = starPos[0].GetDouble(), y = starPos[1].GetDouble(), z = starPos[2].GetDouble();
-                                Status.StarPosX = x; Status.StarPosY = y; Status.StarPosZ = z;
-                                if (!_silentReplay) StarPosChanged?.Invoke(this, (x, y, z));
-                            }
-                        }
-                        if (_silentReplay) break;
-                        if (sysChanged) { _logger.Information("Location -> {System}", sysName); SystemChanged?.Invoke(this, sysName); }
-                        if (stChanged) { _logger.Information("Location -> station {Station}", stName); StationChanged?.Invoke(this, stName); }
+                            if (!string.IsNullOrEmpty(system)) s.System = system;
+                            s.Station = station;
+                            ApplyStarPos(root, s);
+                        });
                         break;
                     }
 
                 case "Docked":
-                    if (root.TryGetProperty("StationName", out var dockedStation))
                     {
-                        var st = dockedStation.GetString() ?? "";
-                        lock (_statusLock) { Status.Station = st; }
-                        if (!_silentReplay) { _logger.Information("Docked -> {Station}", st); StationChanged?.Invoke(this, st); }
+                        var station = Str(root, "StationName");
+                        if (station != null) Update(s => { s.Station = station; s.Interdicted = false; });
+                        break;
                     }
-                    break;
 
                 case "Undocked":
-                    lock (_statusLock) { Status.Station = ""; }
-                    if (!_silentReplay) { _logger.Information("Undocked"); StationChanged?.Invoke(this, ""); }
+                    Update(s => s.Station = "");
                     break;
 
-                case "LoadGame":
-                    {
-                        string cmdr = "", ship = "";
-                        long credits = 0;
-                        lock (_statusLock)
-                        {
-                            if (root.TryGetProperty("Commander", out var c))
-                                Status.Commander = cmdr = c.GetString() ?? "";
-                            if (root.TryGetProperty("Ship", out var s))
-                                Status.ShipType = ship = s.GetString() ?? "";
-                            if (root.TryGetProperty("Credits", out var cr))
-                                Status.Credits = credits = cr.GetInt64();
-                        }
-                        if (!_silentReplay && !string.IsNullOrEmpty(cmdr))
-                        {
-                            _logger.Information("LoadGame -> {Commander} ({Ship})", cmdr, ship);
-                            CommanderChanged?.Invoke(this, (cmdr, ship));
-                        }
-                        break;
-                    }
-
+                // ── Nave ──────────────────────────────────────────
                 case "Loadout":
                     {
-                        string ship = "", name = "", ident = "";
-                        double cap = 0, cargoCap = 0, jumpRange = 0, hull = 1;
-                        long rebuy = 0;
-                        int modules = 0;
-                        lock (_statusLock)
+                        var ship = NormalizeShip(Str(root, "Ship"));
+                        var name = Str(root, "ShipName");
+                        var ident = Str(root, "ShipIdent");
+                        Update(s =>
                         {
-                            if (root.TryGetProperty("Ship", out var s))
-                                Status.ShipType = ship = s.GetString() ?? "";
-                            if (root.TryGetProperty("ShipName", out var sn))
-                                Status.ShipName = name = sn.GetString() ?? "";
-                            if (root.TryGetProperty("ShipIdent", out var si))
-                                Status.ShipIdent = ident = si.GetString() ?? "";
-                            if (root.TryGetProperty("FuelCapacity", out var fc) && fc.TryGetProperty("Main", out var mainCap))
-                            { cap = mainCap.GetDouble(); Status.FuelCapacity = cap; }
-                            if (root.TryGetProperty("CargoCapacity", out var cc))
-                            { cargoCap = cc.GetDouble(); Status.CargoCapacity = cargoCap; }
-                            if (root.TryGetProperty("MaxJumpRange", out var mjr))
-                            { jumpRange = mjr.GetDouble(); Status.MaxJumpRange = jumpRange; }
-                            if (root.TryGetProperty("HullHealth", out var hh))
-                            { hull = hh.GetDouble(); Status.HullHealth = hull; }
-                            if (root.TryGetProperty("Rebuy", out var rb))
-                            { rebuy = rb.GetInt64(); Status.RebuyCost = rebuy; }
+                            if (ship.Length > 0) s.ShipType = ship;
+                            if (name != null) s.ShipName = name;
+                            if (ident != null) s.ShipIdent = ident;
+                            if (root.TryGetProperty("FuelCapacity", out var fc) &&
+                                fc.ValueKind == JsonValueKind.Object &&
+                                fc.TryGetProperty("Main", out var main) && main.TryGetDouble(out var cap))
+                                s.FuelCapacity = cap;
+                            if (root.TryGetProperty("CargoCapacity", out var cc) && cc.TryGetDouble(out var cargoCap))
+                                s.CargoCapacity = cargoCap;
+                            if (root.TryGetProperty("MaxJumpRange", out var mjr) && mjr.TryGetDouble(out var jump))
+                                s.MaxJumpRange = jump;
+                            if (root.TryGetProperty("HullHealth", out var hh) && hh.TryGetDouble(out var hull))
+                                s.HullHealth = hull;
+                            if (root.TryGetProperty("Rebuy", out var rb) && rb.TryGetInt64(out var rebuy))
+                                s.RebuyCost = rebuy;
                             if (root.TryGetProperty("Modules", out var mods) && mods.ValueKind == JsonValueKind.Array)
-                            { modules = mods.GetArrayLength(); Status.ModuleCount = modules; }
-                        }
-                        if (!_silentReplay && !string.IsNullOrEmpty(ship))
-                        {
-                            _logger.Information("Loadout -> {Ship} '{Name}' ({Ident})", ship, name, ident);
-                            ShipChanged?.Invoke(this, (ship, name, ident));
-                        }
+                                s.ModuleCount = mods.GetArrayLength();
+                        });
                         break;
                     }
 
+                case "SetUserShipName":
+                    {
+                        var name = Str(root, "UserShipName");
+                        var ident = Str(root, "UserShipId");
+                        Update(s =>
+                        {
+                            if (name != null) s.ShipName = name;
+                            if (ident != null) s.ShipIdent = ident;
+                        });
+                        break;
+                    }
+
+                // ── Gradi ─────────────────────────────────────────
                 case "Rank":
+                case "Promotion":   // Promotion contiene solo il grado appena cambiato: gli altri restano com'erano
+                    Update(s =>
                     {
-                        int c = 0, t = 0, e = 0, emp = 0, fed = 0, cqc = 0;
-                        lock (_statusLock)
-                        {
-                            if (root.TryGetProperty("Combat", out var v)) Status.RankCombat = c = v.GetInt32();
-                            if (root.TryGetProperty("Trade", out v)) Status.RankTrade = t = v.GetInt32();
-                            if (root.TryGetProperty("Explore", out v)) Status.RankExplore = e = v.GetInt32();
-                            if (root.TryGetProperty("Empire", out v)) Status.RankEmpire = emp = v.GetInt32();
-                            if (root.TryGetProperty("Federation", out v)) Status.RankFederation = fed = v.GetInt32();
-                            if (root.TryGetProperty("CQC", out v)) Status.RankCqc = cqc = v.GetInt32();
-                        }
-                        if (!_silentReplay) RankChanged?.Invoke(this, (c, t, e, emp, fed, cqc));
-                        break;
-                    }
-
-                case "Progress":
-                    {
-                        int c = 0, t = 0, e = 0, emp = 0, fed = 0, cqc = 0;
-                        lock (_statusLock)
-                        {
-                            if (root.TryGetProperty("Combat", out var v)) Status.ProgressCombat = c = v.GetInt32();
-                            if (root.TryGetProperty("Trade", out v)) Status.ProgressTrade = t = v.GetInt32();
-                            if (root.TryGetProperty("Explore", out v)) Status.ProgressExplore = e = v.GetInt32();
-                            if (root.TryGetProperty("Empire", out v)) Status.ProgressEmpire = emp = v.GetInt32();
-                            if (root.TryGetProperty("Federation", out v)) Status.ProgressFederation = fed = v.GetInt32();
-                            if (root.TryGetProperty("CQC", out v)) Status.ProgressCqc = cqc = v.GetInt32();
-                        }
-                        if (!_silentReplay) ProgressChanged?.Invoke(this, (c, t, e, emp, fed, cqc));
-                        break;
-                    }
-
-                case "UnderAttack":
-                    lock (_statusLock) { Status.UnderAttack = true; }
-                    if (!_silentReplay) { _logger.Information("UnderAttack"); UnderAttackChanged?.Invoke(this, true); }
+                        s.RankCombat = Int(root, "Combat", s.RankCombat);
+                        s.RankTrade = Int(root, "Trade", s.RankTrade);
+                        s.RankExplore = Int(root, "Explore", s.RankExplore);
+                        s.RankEmpire = Int(root, "Empire", s.RankEmpire);
+                        s.RankFederation = Int(root, "Federation", s.RankFederation);
+                        s.RankCqc = Int(root, "CQC", s.RankCqc);
+                    });
                     break;
 
+                case "Progress":
+                    Update(s =>
+                    {
+                        s.ProgressCombat = Int(root, "Combat", s.ProgressCombat);
+                        s.ProgressTrade = Int(root, "Trade", s.ProgressTrade);
+                        s.ProgressExplore = Int(root, "Explore", s.ProgressExplore);
+                        s.ProgressEmpire = Int(root, "Empire", s.ProgressEmpire);
+                        s.ProgressFederation = Int(root, "Federation", s.ProgressFederation);
+                        s.ProgressCqc = Int(root, "CQC", s.ProgressCqc);
+                    });
+                    break;
+
+                // ── Combattimento ─────────────────────────────────
+                case "UnderAttack":
+                    {
+                        // Solo se colpiscono noi, e solo se l'evento è recente: rileggendo un journal
+                        // vecchio non deve risultare "sotto attacco" per dieci secondi.
+                        var target = Str(root, "Target");
+                        if ((target == null || target == "You") && EventTime(root) is { } at && IsRecent(at))
+                        {
+                            _underAttackUntil = at + PulseDuration;
+                            Update(s => s.UnderAttack = true);
+                        }
+                        break;
+                    }
+
                 case "Interdicted":
-                    lock (_statusLock) { Status.Interdicted = true; }
-                    if (!_silentReplay) { _logger.Information("Interdicted"); InterdictedChanged?.Invoke(this, true); }
+                    Update(s => { s.Interdicted = true; s.EscapedInterdiction = false; });
                     break;
 
                 case "EscapeInterdiction":
-                    lock (_statusLock) { Status.Interdicted = false; Status.EscapedInterdiction = true; }
-                    if (!_silentReplay) { _logger.Information("EscapeInterdiction"); EscapedInterdictionChanged?.Invoke(this, true); }
+                    {
+                        Update(s => s.Interdicted = false);
+                        if (EventTime(root) is { } at && IsRecent(at))
+                        {
+                            _escapedUntil = at + PulseDuration;
+                            Update(s => s.EscapedInterdiction = true);
+                        }
+                        break;
+                    }
+
+                case "SupercruiseEntry":
+                case "SupercruiseExit":
+                    Update(s => s.Interdicted = false);
+                    break;
+
+                case "Died":
+                    Update(s => { s.Interdicted = false; s.UnderAttack = false; });
                     break;
 
                 case "Bounty":
-                    if (root.TryGetProperty("Reward", out var rew))
                     {
-                        long r = rew.GetInt64();
-                        lock (_statusLock) { Status.LastBounty = r; }
-                        if (!_silentReplay) { _logger.Information("Bounty -> {Reward}", r); BountyChanged?.Invoke(this, r); }
+                        long reward = 0;
+                        if (root.TryGetProperty("TotalReward", out var total) && total.TryGetInt64(out var t))
+                            reward = t;
+                        else if (root.TryGetProperty("Reward", out var r) && r.TryGetInt64(out var single))
+                            reward = single;
+                        if (reward > 0) Update(s => s.LastBounty = reward);
+                        break;
                     }
-                    break;
 
                 case "HullDamage":
-                    if (root.TryGetProperty("Health", out var hlt))
+                    if (root.TryGetProperty("Health", out var health) && health.TryGetDouble(out var h))
+                        Update(s => { s.HullDamage = h; s.HullHealth = h; });
+                    break;
+
+                // ── Missioni ──────────────────────────────────────
+                case "Missions":
+                    // All'avvio il gioco elenca le missioni attive: è l'unico modo di avere il conteggio giusto.
+                    if (root.TryGetProperty("Active", out var active) && active.ValueKind == JsonValueKind.Array)
                     {
-                        double h = hlt.GetDouble();
-                        lock (_statusLock) { Status.HullDamage = h; }
-                        if (!_silentReplay) HullDamageChanged?.Invoke(this, h);
+                        var count = active.GetArrayLength();
+                        Update(s => s.MissionCount = count);
                     }
                     break;
 
                 case "MissionAccepted":
                     {
-                        string name = "";
-                        lock (_statusLock)
+                        var name = Str(root, "LocalisedName") ?? Str(root, "Name");
+                        Update(s =>
                         {
-                            if (root.TryGetProperty("Name", out var n)) Status.LastMissionName = name = n.GetString() ?? "";
-                            Status.MissionCount++;
-                        }
-                        if (!_silentReplay)
-                        {
-                            if (!string.IsNullOrEmpty(name)) MissionNameChanged?.Invoke(this, name);
-                            MissionCountChanged?.Invoke(this, Status.MissionCount);
-                        }
+                            s.MissionCount++;
+                            if (!string.IsNullOrEmpty(name)) s.LastMissionName = name;
+                        });
                         break;
                     }
 
                 case "MissionCompleted":
                     {
                         long reward = 0;
-                        lock (_statusLock)
+                        if (root.TryGetProperty("Reward", out var rw) && rw.TryGetInt64(out var rv)) reward = rv;
+                        Update(s =>
                         {
-                            if (root.TryGetProperty("Reward", out var r)) Status.LastMissionReward = reward = r.GetInt64();
-                            if (Status.MissionCount > 0) Status.MissionCount--;
-                        }
-                        if (!_silentReplay)
-                        {
-                            if (reward > 0) MissionRewardChanged?.Invoke(this, reward);
-                            MissionCountChanged?.Invoke(this, Status.MissionCount);
-                        }
+                            if (s.MissionCount > 0) s.MissionCount--;
+                            if (reward > 0) s.LastMissionReward = reward;
+                        });
                         break;
                     }
 
+                case "MissionAbandoned":
+                case "MissionFailed":
+                    Update(s => { if (s.MissionCount > 0) s.MissionCount--; });
+                    break;
+
+                // ── Esplorazione ──────────────────────────────────
                 case "Scan":
                     {
-                        string body = "", type = "";
-                        lock (_statusLock)
-                        {
-                            if (root.TryGetProperty("BodyName", out var b)) Status.LastScanBody = body = b.GetString() ?? "";
-                            if (root.TryGetProperty("StarType", out var st)) Status.LastScanType = type = st.GetString() ?? "";
-                            else if (root.TryGetProperty("PlanetClass", out var pc)) Status.LastScanType = type = pc.GetString() ?? "";
-                        }
-                        if (!_silentReplay && !string.IsNullOrEmpty(body))
-                        {
-                            _logger.Information("Scan -> {Body} ({Type})", body, type);
-                            ScanBodyChanged?.Invoke(this, body);
-                            ScanTypeChanged?.Invoke(this, type);
-                        }
+                        var body = Str(root, "BodyName");
+                        var type = Str(root, "StarType") ?? Str(root, "PlanetClass");
+                        if (!string.IsNullOrEmpty(body))
+                            Update(s =>
+                            {
+                                s.LastScanBody = body;
+                                s.LastScanType = type ?? "";
+                            });
                         break;
                     }
 
                 case "MaterialCollected":
-                    if (root.TryGetProperty("Name", out var mat))
                     {
-                        string m = mat.GetString() ?? "";
-                        lock (_statusLock) { Status.LastMaterial = m; }
-                        if (!_silentReplay && !string.IsNullOrEmpty(m)) MaterialChanged?.Invoke(this, m);
+                        var material = Str(root, "Name");
+                        if (!string.IsNullOrEmpty(material)) Update(s => s.LastMaterial = material);
+                        break;
                     }
-                    break;
 
                 case "FSSDiscoveryScan":
-                    if (root.TryGetProperty("BodyCount", out var bc))
-                    {
-                        int n = bc.GetInt32();
-                        lock (_statusLock) { Status.FssBodies = n; }
-                        if (!_silentReplay) FssBodiesChanged?.Invoke(this, n);
-                    }
+                    if (root.TryGetProperty("BodyCount", out var bodies) && bodies.TryGetInt32(out var bodyCount))
+                        Update(s => s.FssBodies = bodyCount);
                     break;
 
+                // ── Mercato ───────────────────────────────────────
                 case "MarketSell":
-                    if (root.TryGetProperty("TotalSale", out var ts))
-                    {
-                        long p = ts.GetInt64();
-                        lock (_statusLock) { Status.LastMarketProfit = p; }
-                        if (!_silentReplay) MarketProfitChanged?.Invoke(this, p);
-                    }
+                    if (root.TryGetProperty("TotalSale", out var sale) && sale.TryGetInt64(out var sold))
+                        Update(s => s.LastMarketProfit = sold);
                     break;
             }
         }
@@ -715,37 +621,149 @@ public sealed class EliteJournalWatcher : IDisposable
         }
         catch (Exception ex)
         {
-            _logger.Debug(ex, "Error in ProcessJournalLine");
+            _logger.Debug(ex, "Error processing journal line");
         }
+    }
+
+    private static void ApplyStarPos(JsonElement root, EliteStatusModel s)
+    {
+        if (root.TryGetProperty("StarPos", out var pos) &&
+            pos.ValueKind == JsonValueKind.Array && pos.GetArrayLength() >= 3)
+        {
+            s.StarPosX = pos[0].GetDouble();
+            s.StarPosY = pos[1].GetDouble();
+            s.StarPosZ = pos[2].GetDouble();
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // Status.json
+    // ─────────────────────────────────────────────────────────────
+
+    // Valori "vivi" di Status.json, arrotondati: due letture uguali non devono generare un cambio.
+    private readonly record struct Live(
+        uint Flags, uint Flags2,
+        double FuelMain, double FuelReservoir, double Cargo, long Balance,
+        string Legal, string Body,
+        int Sys, int Eng, int Wep,
+        double Lat, double Lon, double Alt, int Heading);
+
+    private void ReadStatusFile()
+    {
+        // Status.json resta con gli ultimi valori anche a gioco chiuso: finché il journal non dice
+        // che una partita è in corso (LoadGame), non lo si applica.
+        bool running;
+        lock (_stateLock) { running = _status.GameRunning; }
+        if (!running || _journalDirectory == null) return;
+
+        var path = Path.Combine(_journalDirectory, "Status.json");
+        if (!File.Exists(path)) return;
+
+        StatusJson? json;
+        try
+        {
+            var text = ReadFileWithRetry(path);
+            if (string.IsNullOrWhiteSpace(text)) return;
+            json = JsonSerializer.Deserialize<StatusJson>(text, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            return;   // il gioco lo sta riscrivendo: si riprova al giro dopo
+        }
+        catch (IOException)
+        {
+            return;
+        }
+
+        if (json == null) return;
+
+        var pips = json.Pips is { Length: >= 3 } p ? p : null;
+        var live = new Live(
+            json.Flags, json.Flags2 ?? 0,
+            Math.Round(json.Fuel?.FuelMain ?? 0, 1), Math.Round(json.Fuel?.FuelReservoir ?? 0, 2),
+            Math.Round(json.Cargo ?? 0, 1), json.Balance ?? 0,
+            json.LegalState ?? "Unknown", json.BodyName ?? "",
+            pips?[0] ?? _lastLive.Sys, pips?[1] ?? _lastLive.Eng, pips?[2] ?? _lastLive.Wep,
+            Math.Round(json.Latitude ?? 0, 4), Math.Round(json.Longitude ?? 0, 4),
+            Math.Round(json.Altitude ?? 0, 1), json.Heading ?? 0);
+
+        if (live == _lastLive) return;
+        _lastLive = live;
+
+        Update(s =>
+        {
+            s.Flags = live.Flags;
+            s.Flags2 = live.Flags2;
+            s.FuelMain = live.FuelMain;
+            s.FuelReservoir = live.FuelReservoir;
+            s.CargoTons = live.Cargo;
+            s.Balance = live.Balance;
+            s.LegalState = live.Legal;
+            s.Body = live.Body;
+            s.PipsSys = live.Sys;
+            s.PipsEng = live.Eng;
+            s.PipsWep = live.Wep;
+            s.Latitude = live.Lat;
+            s.Longitude = live.Lon;
+            s.Altitude = live.Alt;
+            s.Heading = live.Heading;
+        });
+    }
+
+    private void ExpirePulses()
+    {
+        var now = DateTime.UtcNow;
+
+        bool underAttack, escaped;
+        lock (_stateLock)
+        {
+            underAttack = _status.UnderAttack;
+            escaped = _status.EscapedInterdiction;
+        }
+
+        if (underAttack && now >= _underAttackUntil) Update(s => s.UnderAttack = false);
+        if (escaped && now >= _escapedUntil) Update(s => s.EscapedInterdiction = false);
     }
 
     // ─────────────────────────────────────────────────────────────
     // Utility
     // ─────────────────────────────────────────────────────────────
 
-    private static string ReadFileWithRetry(string path, int retries = 5)
+    private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNameCaseInsensitive = true };
+
+    private static string? Str(JsonElement root, string name) =>
+        root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+
+    private static int Int(JsonElement root, string name, int fallback) =>
+        root.TryGetProperty(name, out var v) && v.TryGetInt32(out var n) ? n : fallback;
+
+    private static DateTime? EventTime(JsonElement root) =>
+        root.TryGetProperty("timestamp", out var t) && t.TryGetDateTime(out var dt)
+            ? dt.ToUniversalTime()
+            : null;
+
+    private static bool IsRecent(DateTime eventTimeUtc) => DateTime.UtcNow - eventTimeUtc < PulseDuration;
+
+    // LoadGame riporta "Anaconda", Loadout "anaconda": si uniforma per non far ballare le maiuscole.
+    private static string NormalizeShip(string? ship) =>
+        string.IsNullOrEmpty(ship) ? "" : char.ToUpperInvariant(ship[0]) + ship[1..];
+
+    private static string ReadFileWithRetry(string path, int attempts = 4)
     {
-        for (int i = 0; i < retries; i++)
+        for (var i = 0; ; i++)
         {
             try
             {
-                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                using var sr = new StreamReader(fs);
-                return sr.ReadToEnd();
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete);
+                using var reader = new StreamReader(fs);
+                return reader.ReadToEnd();
             }
-            catch (IOException) { Thread.Sleep(50); }
+            catch (IOException) when (i < attempts - 1)
+            {
+                Thread.Sleep(30);
+            }
         }
-        return "";
-    }
-
-    public void Dispose()
-    {
-        if (_disposed) return;
-        _disposed = true;
-        _folderRetryTimer?.Dispose();
-        _pollTimer?.Dispose();
-        _statusWatcher?.Dispose();
-        _journalWatcher?.Dispose();
     }
 
     private sealed class StatusJson

@@ -1,7 +1,15 @@
 namespace EliteDangerousPlugin;
 
+/// <summary>
+/// Stato di gioco ricostruito da Status.json e dai journal. Non è thread-safe di suo:
+/// il watcher lo modifica sotto lock e chi legge ne prende una copia con <see cref="Clone"/>.
+/// </summary>
 public sealed class EliteStatusModel
 {
+    // ─── Sessione ───────────────────────────────────────────────
+    /// <summary>True tra un LoadGame e il successivo Shutdown del journal.</summary>
+    public bool GameRunning { get; set; }
+
     // ─── Posizione ──────────────────────────────────────────────
     public string System { get; set; } = "Unknown";
     public string Station { get; set; } = "";
@@ -18,6 +26,7 @@ public sealed class EliteStatusModel
     public string ShipType { get; set; } = "";
     public string ShipName { get; set; } = "";
     public string ShipIdent { get; set; } = "";
+    /// <summary>Frazione 0-1, come nel journal.</summary>
     public double HullHealth { get; set; }
     public double MaxJumpRange { get; set; }
     public long RebuyCost { get; set; }
@@ -30,6 +39,7 @@ public sealed class EliteStatusModel
     // ─── Carburante ─────────────────────────────────────────────
     public double FuelMain { get; set; }
     public double FuelReservoir { get; set; }
+    /// <summary>Capacità del solo serbatoio principale (Loadout.FuelCapacity.Main).</summary>
     public double FuelCapacity { get; set; }
 
     // ─── Carico ─────────────────────────────────────────────────
@@ -60,6 +70,7 @@ public sealed class EliteStatusModel
     public bool Interdicted { get; set; }
     public bool EscapedInterdiction { get; set; }
     public long LastBounty { get; set; }
+    /// <summary>Frazione 0-1, come nel journal.</summary>
     public double HullDamage { get; set; }
 
     // ─── Missioni ───────────────────────────────────────────────
@@ -84,8 +95,14 @@ public sealed class EliteStatusModel
 
     // ─── Comodità ───────────────────────────────────────────────
     public double TotalFuel => FuelMain + FuelReservoir;
-    public double FuelPercent => FuelCapacity > 0.01 ? (TotalFuel / FuelCapacity) * 100.0 : 0.0;
-    public double CargoPercent => CargoCapacity > 0.01 ? (CargoTons / CargoCapacity) * 100.0 : 0.0;
+
+    // La capacità riguarda solo il serbatoio principale: la percentuale va calcolata su FuelMain,
+    // altrimenti con la riserva piena si supererebbe il 100%.
+    public double FuelPercent =>
+        FuelCapacity > 0.01 ? Math.Clamp(FuelMain / FuelCapacity * 100.0, 0.0, 100.0) : 0.0;
+
+    public double CargoPercent =>
+        CargoCapacity > 0.01 ? Math.Clamp(CargoTons / CargoCapacity * 100.0, 0.0, 100.0) : 0.0;
 
     // ─── Flag da Status.json ────────────────────────────────────
     public bool IsDocked => (Flags & 1u) != 0;
@@ -118,26 +135,24 @@ public sealed class EliteStatusModel
     public bool LowOxygen => (Flags2 & (1u << 6)) != 0;
     public bool LowHealth => (Flags2 & (1u << 7)) != 0;
 
-    public void Reset()
+    /// <summary>Copia dello stato, da leggere fuori dal lock del watcher.</summary>
+    public EliteStatusModel Clone() => (EliteStatusModel)MemberwiseClone();
+
+    /// <summary>
+    /// Il gioco si è chiuso: azzera ciò che ha senso solo durante una sessione. Sistema, comandante,
+    /// nave, gradi e crediti restano, perché sono ancora veri e utili da mostrare a gioco chiuso.
+    /// </summary>
+    public void ResetSession()
     {
-        System = "Unknown"; Station = ""; Body = "";
-        Latitude = 0; Longitude = 0; Altitude = 0; Heading = 0;
-        StarPosX = 0; StarPosY = 0; StarPosZ = 0;
-        ShipType = ""; ShipName = ""; ShipIdent = "";
-        HullHealth = 0; MaxJumpRange = 0; RebuyCost = 0; ModuleCount = 0;
+        GameRunning = false;
+
         Flags = 0; Flags2 = 0;
-        FuelMain = 0; FuelReservoir = 0; FuelCapacity = 0;
-        CargoTons = 0; CargoCapacity = 0;
+        FuelMain = 0; FuelReservoir = 0;
+        CargoTons = 0;
         PipsSys = 0; PipsEng = 0; PipsWep = 0;
-        RankCombat = 0; RankTrade = 0; RankExplore = 0;
-        RankEmpire = 0; RankFederation = 0; RankCqc = 0;
-        ProgressCombat = 0; ProgressTrade = 0; ProgressExplore = 0;
-        ProgressEmpire = 0; ProgressFederation = 0; ProgressCqc = 0;
+        Latitude = 0; Longitude = 0; Altitude = 0; Heading = 0;
+        Body = ""; Station = "";
+        LegalState = "Unknown"; Balance = 0;
         UnderAttack = false; Interdicted = false; EscapedInterdiction = false;
-        LastBounty = 0; HullDamage = 0;
-        MissionCount = 0; LastMissionName = ""; LastMissionReward = 0;
-        LastScanBody = ""; LastScanType = ""; LastMaterial = ""; FssBodies = 0;
-        LastMarketProfit = 0;
-        Commander = ""; Credits = 0; LegalState = "Unknown"; Balance = 0;
     }
 }
