@@ -28,10 +28,6 @@
   "license": "MIT",
   "repository": "https://github.com/adallagatacm/EliteDangerousPluginMacrodeck3",
   "compatibility": {
-<<<<<<< HEAD
     "macroDeck": ">=3.1.2"
-=======
-    "macroDeck": ">=3.1.2"
->>>>>>> dc32eeb (Riscrittura plugin: variabili tipizzate, IVariableProvider, supporto Linux/Proton)
   }
 }
