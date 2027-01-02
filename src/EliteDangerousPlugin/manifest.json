@@ -22,6 +22,11 @@
       }
     }
   },
+  "ai": {
+    "interaction": false,
+    "generatedContent": false,
+    "generatedAssets": false
+  },
   "publisher": {
     "name": "Grega81"
   },

@@ -1,5 +1,12 @@
 # Elite Dangerous — Macro Deck 3 Plugin
 
+<a href="https://macro-deck.app/store/com.grega81.elite-dangerous">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://assets.macro-deck.app/branding/Open%20in%20the%20Macro%20Deck%20Store%20Badge%20Dark.png">
+    <img alt="Open in the Macro Deck Store" src="https://assets.macro-deck.app/branding/Open%20in%20the%20Macro%20Deck%20Store%20Badge%20Light.png" height="56">
+  </picture>
+</a>
+
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Macro Deck](https://img.shields.io/badge/Macro%20Deck-3.1.2-orange.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-lightgrey.svg)
@@ -12,7 +19,7 @@ Build live decks that react to what's happening in your cockpit: current system,
 ## Features
 
 - **Real-time monitoring** of Elite Dangerous journals (`Journal.*.log`) and `Status.json`
-- **84 variables** across 14 categories: position, ship, status flags, Odyssey, fuel, cargo, Pips, ranks, progress, combat, missions, exploration, market, commander
+- **85 variables** across 14 categories: session, position, ship, status flags, Odyssey, fuel, cargo, Pips, ranks, progress, combat, missions, exploration, market, commander
 - **Typed variables** — values are exposed as `bool`, `double` or `string` via `IVariableProvider`, not forced to text
 - **Targeted refresh** — when state changes, the plugin asks the host to re-read only the affected variables (`RequestDefinitionRefreshAsync`), with a per-variable `refreshInterval` as a safety net
 - **Incremental journal reading** — only new lines are parsed, no full re-reads
@@ -29,6 +36,12 @@ Build live decks that react to what's happening in your cockpit: current system,
 - Elite Dangerous (any version) with at least one session played
 
 ## Installation
+
+### From the Macro Deck Store (recommended)
+
+Open **Macro Deck → Plugins → Store**, search for **Elite Dangerous**, and click **Install**.
+
+You can also use the button at the top of this page.
 
 ### From a local `.macroDeckPlugin` package
 
@@ -77,6 +90,12 @@ Useful when the plugin's WebSocket session drops silently and variables stop upd
 ## Variables
 
 All variables are exposed with their native type (`bool`, `double`, or `string`). Variables marked as session-only report `Unavailable` when no game session is running.
+
+### Session
+
+| Variable | Description | Source |
+|---|---|---|
+| `ed_game_running` | True while a game session is running (between LoadGame and Shutdown) | Journal (LoadGame / Shutdown) |
 
 ### Position and navigation
 
