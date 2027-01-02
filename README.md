@@ -194,8 +194,8 @@ Note: values are in half-pip units. Divide by 2 to show whole pips. The sum of t
 | Variable | Description | Range | Source |
 |---|---|---|---|
 | `ed_rank_combat` | Combat rank | 0–8 | Rank (Combat) |
-| `ed_rank_trade` | Trade rank | 0–8 | Rank (Trade) |
-| `ed_rank_explore` | Exploration rank | 0–8 | Rank (Explore) |
+| `ed_rank_trade` | Trade rank | 0–14 | Rank (Trade) |
+| `ed_rank_explore` | Exploration rank | 0–14 | Rank (Explore) |
 | `ed_rank_empire` | Empire rank | 0–14 | Rank (Empire) |
 | `ed_rank_federation` | Federation rank | 0–14 | Rank (Federation) |
 | `ed_rank_cqc` | CQC rank | 0–8 | Rank (CQC) |
